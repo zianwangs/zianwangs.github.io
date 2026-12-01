@@ -311,10 +311,21 @@
     const cl = res.indicators.quote[0].close || [];
     const ad = (res.indicators.adjclose && res.indicators.adjclose[0] && res.indicators.adjclose[0].adjclose) || cl;
     const rows = new Map(); // month index -> [close, adjclose]; a later bar in the same month wins
+    // meta.gmtoffset is the exchange's offset *today*; old bars can sit in the other DST state,
+    // so resolve each bar's month in the exchange timezone instead of with one fixed offset.
+    let fmt = null;
+    try { fmt = new Intl.DateTimeFormat("en-US", { timeZone: res.meta.exchangeTimezoneName, year: "numeric", month: "numeric" }); } catch (e) {}
+    const monthOf = t => {
+      if (fmt) {
+        const p = fmt.formatToParts(new Date(t * 1000));
+        return +p.find(x => x.type === "year").value * 12 + (+p.find(x => x.type === "month").value - 1);
+      }
+      const d = new Date((t + off) * 1000);
+      return d.getUTCFullYear() * 12 + d.getUTCMonth();
+    };
     ts.forEach((t, i) => {
       if (cl[i] == null) return;
-      const d = new Date((t + off) * 1000);
-      rows.set(d.getUTCFullYear() * 12 + d.getUTCMonth(), [cl[i], ad[i] != null ? ad[i] : cl[i]]);
+      rows.set(monthOf(t), [cl[i], ad[i] != null ? ad[i] : cl[i]]);
     });
     if (!rows.size) throw new Error("no prices");
     const ks = [...rows.keys()];
