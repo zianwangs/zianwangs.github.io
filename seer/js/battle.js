@@ -1,0 +1,225 @@
+import SEERS from '../data/seers.js';
+import MOVES from '../data/moves.js';
+import NATURES from '../data/natures.js';
+import TYPE_CHART from '../data/type-chart.js';
+import STAT_LEVEL_CHART from '../data/stat-level-chart.js';
+
+const STATS={atk:'攻击',def:'防御',spa:'特攻',spd:'特防',spe:'速度',acc:'命中',crit:'暴击'};
+const EVASION_MOVES=['回避','空间跳跃','急转','暗影跳跃','虚无'];
+const clamp=(n,a,b)=>Math.max(a,Math.min(b,n));
+const pick=a=>a[Math.floor(Math.random()*a.length)];
+
+export default class Battle {
+  constructor(log=()=>{}, count=1) {
+    this.logCallback=log; this.count=count; this.turn=0; this.teams=[[],[]]; this.active=[null,null];
+    this.level=Math.floor(Math.random()*100)+1;
+    this.teams[0]=this.makeTeam(count); this.teams[1]=this.makeTeam(count);
+    this.active=[this.teams[0][0],this.teams[1][0]];
+    this.lastDamage=[0,0]; this.lastHealing=[0,0]; this.events=[];
+  }
+  log(text, side='system'){this.logCallback(text,side);}
+  makeTeam(count){
+    const eligible=Object.values(SEERS).filter(s=>this.level>=s.minLevel&&this.level<=s.maxLevel&&s.baseStats&&s.id);
+    // Special-evolution forms may remain unevolved above their threshold;
+    // each evolved branch is independently gated by its minLevel in seers.js.
+    const pool=[...eligible], out=[];
+    while(out.length<count&&pool.length){const i=Math.floor(Math.random()*pool.length), data=pool.splice(i,1)[0];out.push(this.makeSeer(data));}
+    return out;
+  }
+  movesFor(data){
+    const src=Array.isArray(data.moves)?data.moves:(SEERS[data.moves]?.moves||[]);
+    const list=src.filter(x=>x&&x.level<=this.level&&MOVES[x.name]).map(x=>MOVES[x.name]);
+    const seen=new Set();return list.filter(m=>!seen.has(m.name)&&seen.add(m.name)).sort(()=>Math.random()-.5).slice(0,4).map(m=>({...m,ppNow:m.pp}));
+  }
+  makeSeer(data){
+    const level=this.level, iv=Math.floor(Math.random()*32), nature=pick(NATURES), b=data.baseStats;
+    const stat=k=>Math.floor((Math.floor((b[k]*2+iv)*level/100)+5)*(nature[k]||1));
+    const hp=Math.floor((b.hp*2+iv)*level/100)+level+10;
+    return {...data,level,nature,IV:iv,stats:{maxHp:hp,currentHp:hp,atk:stat('atk'),def:stat('def'),spa:stat('spa'),spd:stat('spd'),spe:stat('spe')},statLevels:{atk:0,def:0,spa:0,spd:0,spe:0,acc:0,crit:0},statuses:[],moveSet:this.movesFor(data)};
+  }
+  get player(){return this.active[0]} get enemy(){return this.active[1]}
+  team(side){return this.teams[side]}
+  alive(side){return this.teams[side].filter(s=>s.stats.currentHp>0)}
+  switch(side,seer){if(!this.teams[side].includes(seer)||seer.stats.currentHp<=0||seer===this.active[side])return false;const old=this.active[side];if(old){old.statLevels={atk:0,def:0,spa:0,spd:0,spe:0,acc:0,crit:0};old.statuses=[];delete old.tempType;}this.active[side]=seer;seer.statLevels={atk:0,def:0,spa:0,spd:0,spe:0,acc:0,crit:0};seer.statuses=[];delete seer.tempType;this.log(`${seer.name} 上场了！`,side?'enemy':'player');return true;}
+  moveUsable(seer,m){return m.ppNow>0}
+  effectiveSpeed(s){let v=s.stats.spe*STAT_LEVEL_CHART.spe[s.statLevels.spe];if(s.statuses.some(x=>x.name==='麻痹'))v*=.25;return v}
+  status(s,name){return s.statuses.find(x=>x.name===name)}
+  addStatus(s,name,duration=0,value=0){
+    if(['烧伤','冻伤','中毒','麻痹','睡眠','害怕','疲惫'].includes(name)&&duration<1)duration=1+Math.floor(Math.random()*3);
+    if(['烧伤','中毒','冻伤','麻痹','睡眠','害怕'].includes(name)&&['神秘守护','斗气护体'].some(n=>this.status(s,n))){this.log(`${s.name}受到守护保护，没有陷入${name}！`);return false;}
+    if(['中毒','烧伤'].includes(name)&&s.type==='机械'){this.log(`${s.name}是机械系，不受${name}影响！`);return false;}
+    if(['烧伤','冻伤','中毒','麻痹','睡眠'].some(n=>this.status(s,n))&&['烧伤','冻伤','中毒','麻痹','睡眠'].includes(name))return false;
+    s.statuses=s.statuses.filter(x=>x.name!==name);s.statuses.push({name,duration,value,fresh:true});this.log(`${s.name}${name==='疲惫'?'陷入疲惫':`陷入${name}`}！`);return true;
+  }
+  async use(side,move,priorityFirst=null){
+    const foe=1-side, user=this.active[side], target=this.active[foe]; if(!user||user.stats.currentHp<=0)return {acted:false};
+    this.lastHealing=[0,0];
+    if(!move){this.log(`${user.name}无可用技能，只能被动等待。`,side?'enemy':'player');this.endAction(side);return {acted:false};}
+    if(move.ppNow<=0){this.log(`${move.name}的PP已耗尽！`);return {acted:false};}
+    const own=this.status(user,'疲惫');if(own){this.log(`${user.name}因疲惫无法行动！`);this.endAction(side);return {acted:true,blocked:true,healing:[...this.lastHealing]};}
+    const sleep=this.status(user,'睡眠');if(sleep){if(Math.random()<.35){user.statuses=user.statuses.filter(s=>s!==sleep);this.log(`${user.name}醒来了！`);}else{this.log(`${user.name}还在睡眠中！`);this.endAction(side);return {acted:true,blocked:true,healing:[...this.lastHealing]};}}
+    if(this.status(user,'害怕')){this.log(`${user.name}因害怕无法行动！`);this.endAction(side);return {acted:true,blocked:true,healing:[...this.lastHealing]};}
+    if(this.status(user,'麻痹')){this.log(`${user.name}因麻痹无法行动！`);this.endAction(side);return {acted:true,blocked:true,healing:[...this.lastHealing]};}
+    move.ppNow--; this.log(`${user.name}使用了${move.name}！`,side?'enemy':'player');
+    let aim=move.target===0?user:target;
+    if(aim.statuses.some(s=>s.name==='闪避保护')&&move.category==='属性'&&move.target!==0){this.log(`${move.name}被圣洁挡下了！`);this.endAction(side);return {acted:true};}
+    if(move.accuracy!==true&&Math.random()>move.accuracy/100*STAT_LEVEL_CHART.acc[user.statLevels.acc]){this.log(`${move.name}没有命中！`);this.endAction(side);return {acted:true,hit:false,miss:true,damage:0,healing:[...this.lastHealing]};}
+    const desc=move.description||'';
+    if(move.category!=='属性'){
+      let typeEffect=TYPE_CHART[move.type]?.[target.tempType||target.type]??1;
+      if((user.statuses.some(s=>s.name==='属性反转')||target.statuses.some(s=>s.name==='属性反转'))&&typeEffect===0)typeEffect=2;
+      if(typeEffect===0){this.log(`${target.name}免疫了${move.type}系攻击！`,foe?'enemy':'player');this.endAction(side);return {acted:true,hit:false,damage:0,crit:false,effectiveness:0,healing:[...this.lastHealing]};}
+    }
+    // 回避类技能 only work when their user actually acts before the incoming
+    // attack this turn. The turn order can come from move priority, so speed
+    // comparison alone gives the wrong answer here.
+    if(move.category!=='属性'&&priorityFirst===false&&target.statuses.some(s=>EVASION_MOVES.includes(s.name)&&s.evasionTurn===this.turn)){this.log(`${target.name}及时回避，${move.name}未命中！`);this.endAction(side);return {acted:true,hit:false,miss:true,damage:0,healing:[...this.lastHealing]};}
+    if(move.category==='属性'&&move.target!==0&&target.statuses.some(s=>s.name==='圣洁')){this.log(`${target.name}的圣洁使属性技能无效！`);this.endAction(side);return {acted:true,healing:[...this.lastHealing]};}
+    let damage=0,hit=true,crit=false,effectiveness=1,burnApplied=false,fixedBuffApplied=false,shieldBlocked=false;
+    if(move.category!=='属性'){
+      if(move.name==='极度冰点'){damage=target.stats.currentHp;}
+      else if(move.name==='同生共死'){if(target.stats.currentHp<=user.stats.currentHp){hit=false;this.log('对方体力不高于自身，技能未命中！')}else damage=target.stats.currentHp-user.stats.currentHp;}
+      else if(move.name==='献祭'){damage=user.level;}
+      else if(move.name==='克制'||move.name==='能量'){damage=(this.lastDamage[foe]||0)*2;this.log(`${move.name}返还了${damage}点伤害！`);}
+      else if(move.name==='幻化利刃'){damage=Math.floor(user.stats.currentHp/2)+user.IV;}
+      else {
+        let power=move.power||0;
+        if(/随机范围50~150/.test(desc))power=50+Math.floor(Math.random()*101);
+        if(/对方体力小于1\/2时威力加倍/.test(desc)&&target.stats.currentHp<target.stats.maxHp/2)power*=2;
+        if(/自身HP小于1\/2时威力为2倍/.test(desc)&&user.stats.currentHp<user.stats.maxHp/2)power*=2;
+        if(/自身HP小于1\/3时威力为2倍/.test(desc)&&user.stats.currentHp<user.stats.maxHp/3)power*=2;
+        if(/后出手的话威力为2倍/.test(desc)&&this.effectiveSpeed(user)<this.effectiveSpeed(target))power*=2;
+        if(/先出手的话威力为2倍/.test(desc)&&this.effectiveSpeed(user)>this.effectiveSpeed(target))power*=2;
+        if(/惩罚/.test(desc))power+=Object.values(target.statLevels).filter(v=>v>0).reduce((a,v)=>a+v,0)*10;
+        if(user.statuses.some(s=>s.name==='充电')&&move.type==='电')power*=2;
+        if(user.statuses.some(s=>s.name==='电能聚合')&&move.type==='电')power*=2;
+        if(user.statuses.some(s=>s.name==='精神集中')&&move.type==='超能')power*=2;
+        if(user.statuses.some(s=>s.name==='季风')&&move.type==='飞行')power*=2;
+        if(user.statuses.some(s=>s.name==='大晴天')&&move.type==='光')power*=2;
+        if(user.statuses.some(s=>['太阳能','超能力','无尽纠缠','碎梦袭强化'].includes(s.name)))power*=2;
+        if(move.name==='铁山靠'&&['烧伤','冻伤','中毒'].some(n=>this.status(user,n)))power*=2;
+        if(user.statuses.some(s=>s.name==='幻影双刃')&&Math.random()< (user.stats.currentHp<user.stats.maxHp/2?.6:.2))power*=2;
+        if(user.statuses.some(s=>s.name==='攻击必暴'))crit=true;
+        else {const critBoost=this.status(user,'暴击提升');crit=Math.random()<((move.crit||0)+(STAT_LEVEL_CHART.crit[user.statLevels.crit]||0)+(critBoost?(critBoost.value||1)/16:0));}
+        const phys=move.category==='物理',atkKey=phys?'atk':'spa',defKey=phys?'def':'spd';
+        let atk=user.stats[atkKey]*STAT_LEVEL_CHART[atkKey][user.statLevels[atkKey]],def=target.stats[defKey]*STAT_LEVEL_CHART[defKey][target.statLevels[defKey]];
+        if(target.statuses.some(s=>s.name==='模仿术')&&phys)def=user.stats.def;
+        if(target.statuses.some(s=>s.name==='变化术')&&phys)atk=target.stats.atk;
+        if(crit){if(target.statLevels[defKey]>0)def=target.stats[defKey];this.log('打出了致命一击！',side?'enemy':'player');}
+        effectiveness=TYPE_CHART[move.type]?.[target.tempType||target.type]??1;if(user.statuses.some(s=>s.name==='属性反转')||target.statuses.some(s=>s.name==='属性反转'))effectiveness=effectiveness?1/effectiveness:2;
+        const stab=(user.tempType||user.type)===move.type?1.5:1;
+        let strikes=1;if(move.multiStrike)strikes=Math.floor(Math.random()*(move.multiStrike[1]-move.multiStrike[0]+1))+move.multiStrike[0];
+        damage=Math.max(1,Math.floor(((.4*user.level+2)*power*(atk/Math.max(1,def))/50+2)*(217+Math.floor(Math.random()*39))/255*stab*(crit?2:1)*effectiveness*strikes));
+        const fixed=desc.match(/(?:额外增加|额外附加)(\d+)点固定伤害/);if(fixed)damage+=Number(fixed[1]);
+        if(/附加所造成伤害值10%的固定伤害/.test(desc))damage+=Math.floor(damage*.1);
+        const fixedBuff=this.status(user,'追加固伤');if(fixedBuff){damage+=fixedBuff.value;fixedBuffApplied=true;}
+        if(this.status(user,'烧伤')&&move.name!=='铁山靠'){damage=Math.floor(damage/2);burnApplied=true;}
+        const hitCap=target.statuses.find(s=>s.name==='伤害上限');if(hitCap)damage=Math.min(damage,hitCap.value);
+        const counter=target.statuses.find(s=>s.name==='反伤蓄力');
+        if(counter){const reflected=damage*counter.value;target.statuses=target.statuses.filter(s=>s!==counter);damage=0;this.hurt(user,reflected,side,'被反击');}
+        for(const reflector of target.statuses.filter(s=>['反击风暴','灵光反冲','冰镜反射','心灵共鸣','闪电环'].includes(s.name))){const ratio=reflector.name==='反击风暴'?.25:reflector.name==='闪电环'?.5:1/3;this.hurt(user,Math.floor(damage*ratio),side,'被反弹');}
+        if(target.statuses.some(s=>['光之壁','雪护盾','幻影斗篷','五彩音域','地泉喷涌'].includes(s.name))&&move.category==='特殊')damage=Math.floor(damage/2);
+        if(target.statuses.some(s=>['透明术','电之壁垒','平行位面','崎岖'].includes(s.name))&&move.category==='物理')damage=Math.floor(damage/2);
+        if(target.statuses.some(s=>s.name==='玩水')&&move.type==='火')damage=Math.floor(damage/2);
+        if(target.statuses.some(s=>s.name==='火焰壁')&&move.type==='火')damage=Math.floor(damage/2);
+        const damageReduction=target.statuses.find(s=>s.name==='骁勇战魂');if(damageReduction)damage=Math.max(0,damage-250);
+        const endure=target.statuses.find(s=>s.name==='星辰守护');if(endure&&damage>=target.stats.currentHp){damage=Math.max(0,target.stats.currentHp-1);target.statuses=target.statuses.filter(s=>s!==endure);this.log(`${target.name}凭借星辰守护坚持了下来！`)}
+        const shield=target.statuses.find(s=>s.name==='护盾');if(shield){const block=Math.min(damage,shield.value);damage-=block;shield.value-=block;if(block>0)shieldBlocked=true;if(!shield.value)target.statuses=target.statuses.filter(s=>s!==shield);this.log(`${target.name}的护盾抵挡了${block}点伤害！`)}
+      }
+      if(hit&&!fixedBuffApplied){const fixedBuff=this.status(user,'追加固伤');if(fixedBuff)damage+=fixedBuff.value;}
+      if(hit&&this.status(user,'烧伤')&&move.name!=='铁山靠'&&!burnApplied)damage=Math.floor(damage/2);
+      if(hit&&target.statuses.some(s=>['绿光波','蓝色彗星','攻击减半'].includes(s.name)))damage=Math.floor(damage/2);
+      if(hit){
+        const protectedStatus=target.statuses.find(s=>s.name==='保护');if(protectedStatus){target.statuses=target.statuses.filter(s=>s!==protectedStatus);damage=0;this.log(`${target.name}完全抵挡了攻击！`)}
+        if(move.name==='手下留情'&&damage>=target.stats.currentHp)damage=Math.max(0,target.stats.currentHp-1);
+        target.stats.currentHp=Math.max(0,target.stats.currentHp-damage);this.log(`${target.name}受到${damage}点伤害！`,foe?'enemy':'player');
+        this.lastDamage[side]=damage;
+        if(damage>200&&target.statuses.some(s=>s.name==='反击中毒'))this.addStatus(user,'中毒');
+        if(crit&&damage>0){}
+        for(const e of move.secondaryEffects||[])if(Math.random()*100<(e.chance??100)){const recipient=e.target===0?user:target;if(e.type==='statChange'){if(Array.isArray(e.stat))e.stat.forEach((stat,i)=>this.changeStat(recipient,stat,Array.isArray(e.change)?e.change[i]:e.change,side));else this.changeStat(recipient,e.stat,e.change,side)}if(e.type==='status'){this.addStatus(recipient,e.status,e.duration||0);if(recipient===target){const st=this.status(target,e.status);if(st)st.fresh=false}}}
+        if(move.drain&&damage){const n=Math.floor(damage*move.drain);this.heal(user,n,side);}
+        if(move.recoil&&damage){this.hurt(user,Math.floor(damage*move.recoil),side,'反作用力');}
+        if(desc.includes('额外增加30点固定伤害')===false&&['电火花','空气切裂','旋转冲击','龙之怒','海啸','伤害射线','渗透劲','撼地震波','断空破','元素喷吐','元素'].includes(move.name)){}
+      }
+    }
+    if(hit&&move.category==='属性')for(const e of move.secondaryEffects||[])if(Math.random()*100<(e.chance??100)){const recipient=e.target===0?user:target;if(e.type==='statChange'){if(Array.isArray(e.stat))e.stat.forEach((stat,i)=>this.changeStat(recipient,stat,Array.isArray(e.change)?e.change[i]:e.change,side));else this.changeStat(recipient,e.stat,e.change,side)}if(e.type==='status'){this.addStatus(recipient,e.status,e.duration||0);if(recipient===target){const st=this.status(target,e.status);if(st)st.fresh=false}}}
+    if(hit)this.applySpecial(user,target,move,side,damage,desc);
+    if(move.heal)this.heal(user,Math.floor(user.stats.maxHp*move.heal),side);
+    if(move.name==='永恒')user.moveSet.forEach(m=>{if(m!==move)m.ppNow=m.pp;});
+    if(move.name==='眼球的掌控'){user.stats.currentHp=0;const next=this.teams[side].find(s=>s!==user&&s.stats.currentHp>0);if(next){next.statLevels.def=clamp(next.statLevels.def+1,-6,6);next.statLevels.spd=clamp(next.statLevels.spd+1,-6,6);this.log(`${next.name}获得了防御与特防强化！`)} }
+    this.endAction(side);return {acted:true,hit,damage,crit,effectiveness,shieldBlocked,healing:[...this.lastHealing]};
+  }
+  changeStat(s,stat,delta,side){if(s.statuses.some(x=>['白雾','护体光环','百变随心','镜影术','斗气护体'].includes(x.name))&&delta<0){if(this.status(s,'镜影术'))this.changeStat(this.active[1-side],stat,delta,1-side);else this.log(`${s.name}受到保护，能力没有下降！`);return;}const old=s.statLevels[stat]||0;s.statLevels[stat]=clamp(old+delta,-6,6);if(old!==s.statLevels[stat])this.log(`${s.name}的${STATS[stat]||stat}${delta>0?'提升':'下降'}了${Math.abs(s.statLevels[stat]-old)}级！`,side?'enemy':'player');}
+  heal(s,n,side){const got=Math.min(n,s.stats.maxHp-s.stats.currentHp);s.stats.currentHp+=got;if(got){this.lastHealing[side]=(this.lastHealing[side]||0)+got;this.log(`${s.name}回复了${got}点体力！`,side?'enemy':'player');}}
+  hurt(s,n,side,reason=''){const got=Math.min(n,s.stats.currentHp);s.stats.currentHp-=got;if(got)this.log(`${s.name}${reason}受到${got}点伤害！`,side?'enemy':'player');}
+  applySpecial(user,target,m,side,damage,desc){
+    const name=m.name, foe=1-side;
+    const put=(s,n,d=0,v=0)=>{const ok=this.addStatus(s,n,d,v);if(s===target){const st=this.status(s,n);if(st)st.fresh=false}return ok};
+    if(name==='寄生种子'&&target.type!=='草')put(target,'寄生种子',5);
+    if(name==='玩水')put(user,'玩水',5); if(name==='白雾')put(user,'白雾',5);
+    if(name==='充电')put(user,'充电',1);if(name==='电能聚合')put(user,'电能聚合',2);if(name==='精神集中')put(user,'精神集中',1);if(name==='季风')put(user,'季风',1);
+    if(['光之壁','雪护盾','电之壁垒','透明术','幻影斗篷','五彩音域','地泉喷涌','平行位面','崎岖','反击风暴','灵光反冲','冰镜反射','闪电环','模仿术','变化术',...EVASION_MOVES,'太阳能','超能力','集火','无尽纠缠','神秘守护','斗气护体','扎根','寒冰碎裂','三回合复原','骁勇战魂','幻影双刃','反击中毒','伤害上限','镇魂歌','星辰守护','圣洁','护体光环','百变随心','白雾','玩水','反伤蓄力','攻击必暴','大晴天','火焰壁','永恒','闪避保护','反击风暴','心灵共鸣','自然的掩护'].includes(name)){
+      let duration=5, value=0;
+      if(name==='反击风暴'||name==='心灵共鸣')duration=4+Math.floor(Math.random()*2);
+      if(name==='斗气护体')duration=4;
+      if(name==='灵光反冲'||name==='冰镜反射')duration=2+Math.floor(Math.random()*2);
+      if(name==='闪电环')duration=3;
+      if(EVASION_MOVES.includes(name))duration=1;if(name==='太阳能'||name==='集火'||name==='充电'||name==='精神集中'||name==='季风')duration=1;if(name==='电能聚合'||name==='超能力'||name==='无尽纠缠')duration=2;
+      const damageBoostTurns=desc.match(/(\d+)回合攻击伤害是正常状态下的2倍/);if(damageBoostTurns)duration=Number(damageBoostTurns[1]);
+      if(name==='五彩音域'||name==='地泉喷涌')duration=3;if(name==='扎根'||name==='三回合复原'||name==='骁勇战魂'||name==='反击中毒'||name==='伤害上限'||name==='末日宣告'||name==='紧勒')duration=3;
+      const reductionTurns=desc.match(/(\d+)回合.*受到的?(?:特殊|物理|火系)攻击伤害减半/);if(reductionTurns)duration=Number(reductionTurns[1]);
+      if(name==='寒冰碎裂')duration=2;if(name==='星辰守护')duration=1;if(name==='镇魂歌')duration=3;
+      if(name==='护盾')value=50;if(name==='伤害上限')value=250;if(name==='反伤蓄力')value=2;
+      if(name==='攻击必暴')duration=2;
+      if(name==='圣洁')put(user,'圣洁',5);else put(user,name,duration,value);
+      if(EVASION_MOVES.includes(name)){const evasion=this.status(user,name);if(evasion)evasion.evasionTurn=this.turn;}
+    }
+    const fixedShield=desc.match(/(?:可|可以)抵挡(\d+)点伤害/);if(fixedShield)put(user,'护盾',0,Number(fixedShield[1]));
+    if(name==='寒冰碎裂')put(user,'攻击必暴',2);
+    if(name==='斗气护体')put(user,'暴击提升',3,5);
+    if(/要害概率增加1\/16/.test(desc))put(user,'暴击提升',5);
+    if(/必定.*致命一击/.test(desc))put(user,'攻击必暴',2);
+    if(/抵挡(?:下)?1次(?:对手的)?攻击/.test(desc))put(user,'保护');if(name==='圣洁')put(user,'圣洁',5);
+    const opponentReduction=desc.match(/(\d+)回合使对方攻击伤害是正常状态下的1\/2倍/);if(opponentReduction)put(user,name,Number(opponentReduction[1]));
+    if(damage>0&&(name==='柔软拳'||name==='破邪十字军'))put(target,'攻击减半',1);
+    if(name==='玩水'||name==='白雾'||name==='光之壁'||name==='透明术'||name==='神秘守护'||name==='充电'||name==='电能聚合'||name==='精神集中'||name==='季风'||name==='空间跳跃'||name==='虚无'||name==='绿光波'||name==='蓝色彗星'||name==='星辰守护'||name==='模仿术'||name==='变化术'||name==='反击风暴'||name==='灵光反冲'||name==='冰镜反射'||name==='扎根'||name==='寒冰碎裂'||name==='镇魂歌'||name==='圣洁'||name==='百变随心'||name==='护体光环'||name==='太阳能'||name==='超能力'||name==='大晴天'||name==='自然的掩护'||name==='心灵共鸣'){}
+    if(name==='消化不良'||name==='冰凌之光'||name==='飞翔之光'||name==='派派光线'||name==='时空感应'||name==='日月皆伤'||name==='石破天惊'||name==='圣堂之门')target.statLevels=Object.fromEntries(Object.entries(target.statLevels).map(([k,v])=>[k,Math.min(0,v)]));
+    if(['胃液','高速旋转','万丈光芒','回光返照','浩瀚苍穹','千烈虚光闪'].includes(name))user.statLevels=Object.fromEntries(Object.entries(user.statLevels).map(([k,v])=>[k,Math.max(0,v)]));
+    if(name==='水晶之柩'||name==='宝石脉冲'){if(target.stats.currentHp<=0)this.heal(user,Math.floor(user.stats.maxHp/3),side)}
+    if(name==='疲乏撕咬'&&target.stats.currentHp<=0){const next=this.teams[foe].find(s=>s!==target&&s.stats.currentHp>0);if(next)next.stats.maxHp=Math.floor(next.stats.maxHp*2/3),next.stats.currentHp=Math.min(next.stats.currentHp,next.stats.maxHp)}
+    if(name==='海洋之心'||name==='魑魅魍魉'||name==='圣灵魔闪光'){const fraction=name==='海洋之心'?1/4:name==='魑魅魍魉'?1/5:1/8;this.hurt(target,Math.floor(target.stats.currentHp*fraction),foe,'被技能削减体力')}
+    if(name==='灵魂附体'||name==='能量灌注'){user.stats.currentHp=0;const next=this.teams[side].find(s=>s!==user&&s.stats.currentHp>0);if(next){const a=name==='灵魂附体'?'spa':'def',b=name==='灵魂附体'?'spd':'spa';next.statLevels[a]=clamp(next.statLevels[a]+1,-6,6);next.statLevels[b]=clamp(next.statLevels[b]+1,-6,6);this.log(`${next.name}获得了${STATS[a]}与${STATS[b]}强化！`)}}
+    const cap=desc.match(/受到(?:的)?伤害不超过(\d+)/);if(cap){const capTurns=desc.match(/(\d+)回合/);put(user,'伤害上限',capTurns?Number(capTurns[1]):2,Number(cap[1]));}
+    if(name==='龙卷水击打')target.stats.maxHp=Math.max(1,target.stats.maxHp-10),target.stats.currentHp=Math.min(target.stats.currentHp,target.stats.maxHp);
+    if(name==='同生共死'&&damage)target.stats.currentHp=user.stats.currentHp;
+    if(name==='极度冰点')target.stats.currentHp=0;
+    if(name==='幻空魔牙冲'||name==='幻魔空牙冲')target.statuses=target.statuses.filter(s=>s.duration===0&&!['保护','护盾','反伤蓄力'].includes(s.name));
+    if(name==='属性反转')put(user,'属性反转',5);
+    if(name==='属性复制'){user.tempType=target.type;put(user,'属性复制',5);}
+    if(name==='碎梦袭'){const raised=Object.entries(target.statLevels).filter(([,v])=>v>0);if(raised.length){for(const [k,v]of raised){user.statLevels[k]=clamp(user.statLevels[k]+v,-6,6);target.statLevels[k]=0;}put(user,'碎梦袭强化',2)}}
+    if(name==='模仿术')put(user,'模仿术',5);if(name==='变化术')put(user,'变化术',5);
+    if(name==='疲惫撕咬'){} if(name==='镇魂歌')put(target,'镇魂歌',3);
+    if(name==='精神控制'){for(const m of target.moveSet){const lost=Math.min(2,m.ppNow);m.ppNow-=lost;if(lost)this.log(`${target.name}的${m.name}损失了${lost}点PP！`)}}
+    if(name==='刺刃甲壳'){put(user,'神秘守护',4);put(user,'反击中毒',3)}
+    if(name==='极度冰点')this.log(`${target.name}被极度冰点击倒！`);
+    if(name==='寄生种子'&&target.type==='草')this.log('草系精灵不受寄生种子影响！');
+    if(['刺身撞击','枷锁','荆棘','末日宣告','紧勒','魂之挽歌','旋灭裂空阵','腐蚀','刀轮冲撞'].includes(name)){const value=name==='刺身撞击'?50:name==='枷锁'?60:name==='荆棘'?20:name==='魂之挽歌'?50:30;put(user,'追加固伤',['刺身撞击','枷锁','荆棘','腐蚀','刀轮冲撞','魂之挽歌','旋灭裂空阵'].includes(name)?5:3,value);}
+    if(name==='三回合复原'){}
+  }
+  endAction(side){
+    const s=this.active[side];if(!s)return;
+    for(const st of [...s.statuses]){
+      if(st.fresh){st.fresh=false;continue;}
+      if(st.name==='中毒')this.hurt(s,Math.max(1,Math.floor(s.stats.maxHp/8)),side,'中毒');
+      if(st.name==='烧伤'||st.name==='冻伤')this.hurt(s,Math.max(1,Math.floor(s.stats.maxHp/16)),side,st.name);
+      if(st.name==='寄生种子'){const n=Math.max(1,Math.floor(s.stats.maxHp/8));this.hurt(s,n,side,'寄生种子');this.heal(this.active[1-side],n,1-side)}
+      if(st.name==='扎根')this.heal(s,Math.floor(s.stats.maxHp/6),side);
+      if(st.name==='自然的掩护')this.heal(s,Math.floor(s.stats.maxHp/5),side);
+      if(st.name==='三回合复原'||st.name==='骁勇战魂'){this.heal(s,250,side);st.value=(st.value||0)+250;}
+      if(st.name==='镇魂歌'&&st.duration<=1)this.hurt(s,s.stats.currentHp,side,'镇魂歌');
+      if(st.duration>0){st.duration--;if(st.duration===0&&!['护盾','保护','反伤蓄力'].includes(st.name)){if(st.name==='属性复制')delete s.tempType;s.statuses=s.statuses.filter(x=>x!==st);}}
+    }
+    // one-turn and timed battle modifiers expire after the affected turn
+    for(const s2 of this.teams[side])s2.statuses=s2.statuses.filter(st=>st.duration!==0||['护盾','保护','寄生种子','反伤蓄力'].includes(st.name));
+  }
+}
