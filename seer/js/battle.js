@@ -15,7 +15,7 @@ export default class Battle {
     this.level=Math.floor(Math.random()*100)+1;
     this.teams[0]=this.makeTeam(count); this.teams[1]=this.makeTeam(count);
     this.active=[this.teams[0][0],this.teams[1][0]];
-    this.lastDamage=[0,0]; this.lastHealing=[0,0]; this.events=[];
+    this.lastDamage=[0,0]; this.lastHealing=[0,0]; this.lastMaxHpLoss=null; this.events=[];
   }
   log(text, side='system'){this.logCallback(text,side);}
   makeTeam(count){
@@ -54,6 +54,7 @@ export default class Battle {
   async use(side,move,priorityFirst=null){
     const foe=1-side, user=this.active[side], target=this.active[foe]; if(!user||user.stats.currentHp<=0)return {acted:false};
     this.lastHealing=[0,0];
+    this.lastMaxHpLoss=null;
     if(!move){this.log(`${user.name}无可用技能，只能被动等待。`,side?'enemy':'player');this.endAction(side);return {acted:false};}
     if(move.ppNow<=0){this.log(`${move.name}的PP已耗尽！`);return {acted:false};}
     const own=this.status(user,'疲惫');if(own){this.log(`${user.name}因疲惫无法行动！`);this.endAction(side);return {acted:true,blocked:true,healing:[...this.lastHealing]};}
@@ -75,7 +76,7 @@ export default class Battle {
     // comparison alone gives the wrong answer here.
     if(move.category!=='属性'&&priorityFirst===false&&target.statuses.some(s=>EVASION_MOVES.includes(s.name)&&s.evasionTurn===this.turn)){this.log(`${target.name}及时回避，${move.name}未命中！`);this.endAction(side);return {acted:true,hit:false,miss:true,damage:0,healing:[...this.lastHealing]};}
     if(move.category==='属性'&&move.target!==0&&target.statuses.some(s=>s.name==='圣洁')){this.log(`${target.name}的圣洁使属性技能无效！`);this.endAction(side);return {acted:true,healing:[...this.lastHealing]};}
-    let damage=0,hit=true,crit=false,effectiveness=1,burnApplied=false,fixedBuffApplied=false,shieldBlocked=false;
+    let damage=0,hit=true,crit=false,effectiveness=1,burnApplied=false,fixedBuffApplied=false,shieldBlocked=false,protectedBlocked=false;
     if(move.category!=='属性'){
       if(move.name==='极度冰点'){damage=target.stats.currentHp;}
       else if(move.name==='同生共死'){if(target.stats.currentHp<=user.stats.currentHp){hit=false;this.log('对方体力不高于自身，技能未命中！')}else damage=target.stats.currentHp-user.stats.currentHp;}
@@ -130,7 +131,7 @@ export default class Battle {
       if(hit&&this.status(user,'烧伤')&&move.name!=='铁山靠'&&!burnApplied)damage=Math.floor(damage/2);
       if(hit&&target.statuses.some(s=>['绿光波','蓝色彗星','攻击减半'].includes(s.name)))damage=Math.floor(damage/2);
       if(hit){
-        const protectedStatus=target.statuses.find(s=>s.name==='保护');if(protectedStatus){target.statuses=target.statuses.filter(s=>s!==protectedStatus);damage=0;this.log(`${target.name}完全抵挡了攻击！`)}
+        const protectedStatus=target.statuses.find(s=>s.name==='保护');if(protectedStatus){target.statuses=target.statuses.filter(s=>s!==protectedStatus);damage=0;protectedBlocked=true;this.log(`${target.name}完全抵挡了攻击！`)}
         if(move.name==='手下留情'&&damage>=target.stats.currentHp)damage=Math.max(0,target.stats.currentHp-1);
         target.stats.currentHp=Math.max(0,target.stats.currentHp-damage);this.log(`${target.name}受到${damage}点伤害！`,foe?'enemy':'player');
         this.lastDamage[side]=damage;
@@ -147,7 +148,7 @@ export default class Battle {
     if(move.heal)this.heal(user,Math.floor(user.stats.maxHp*move.heal),side);
     if(move.name==='永恒')user.moveSet.forEach(m=>{if(m!==move)m.ppNow=m.pp;});
     if(move.name==='眼球的掌控'){user.stats.currentHp=0;const next=this.teams[side].find(s=>s!==user&&s.stats.currentHp>0);if(next){next.statLevels.def=clamp(next.statLevels.def+1,-6,6);next.statLevels.spd=clamp(next.statLevels.spd+1,-6,6);this.log(`${next.name}获得了防御与特防强化！`)} }
-    this.endAction(side);return {acted:true,hit,damage,crit,effectiveness,shieldBlocked,healing:[...this.lastHealing]};
+    this.endAction(side);return {acted:true,hit,damage,crit,effectiveness,shieldBlocked,protectedBlocked,maxHpLoss:this.lastMaxHpLoss,healing:[...this.lastHealing]};
   }
   changeStat(s,stat,delta,side){if(s.statuses.some(x=>['白雾','护体光环','百变随心','镜影术','斗气护体'].includes(x.name))&&delta<0){if(this.status(s,'镜影术'))this.changeStat(this.active[1-side],stat,delta,1-side);else this.log(`${s.name}受到保护，能力没有下降！`);return;}const old=s.statLevels[stat]||0;s.statLevels[stat]=clamp(old+delta,-6,6);if(old!==s.statLevels[stat])this.log(`${s.name}的${STATS[stat]||stat}${delta>0?'提升':'下降'}了${Math.abs(s.statLevels[stat]-old)}级！`,side?'enemy':'player');}
   heal(s,n,side){const got=Math.min(n,s.stats.maxHp-s.stats.currentHp);s.stats.currentHp+=got;if(got){this.lastHealing[side]=(this.lastHealing[side]||0)+got;this.log(`${s.name}回复了${got}点体力！`,side?'enemy':'player');}}
@@ -186,7 +187,7 @@ export default class Battle {
     if(name==='消化不良'||name==='冰凌之光'||name==='飞翔之光'||name==='派派光线'||name==='时空感应'||name==='日月皆伤'||name==='石破天惊'||name==='圣堂之门')target.statLevels=Object.fromEntries(Object.entries(target.statLevels).map(([k,v])=>[k,Math.min(0,v)]));
     if(['胃液','高速旋转','万丈光芒','回光返照','浩瀚苍穹','千烈虚光闪'].includes(name))user.statLevels=Object.fromEntries(Object.entries(user.statLevels).map(([k,v])=>[k,Math.max(0,v)]));
     if(name==='水晶之柩'||name==='宝石脉冲'){if(target.stats.currentHp<=0)this.heal(user,Math.floor(user.stats.maxHp/3),side)}
-    if(name==='疲乏撕咬'&&target.stats.currentHp<=0){const next=this.teams[foe].find(s=>s!==target&&s.stats.currentHp>0);if(next)next.stats.maxHp=Math.floor(next.stats.maxHp*2/3),next.stats.currentHp=Math.min(next.stats.currentHp,next.stats.maxHp)}
+    if(name==='疲乏撕咬'&&target.stats.currentHp<=0){const next=this.teams[foe].find(s=>s!==target&&s.stats.currentHp>0);if(next){const oldMax=next.stats.maxHp;next.stats.maxHp=Math.floor(oldMax*2/3);next.stats.currentHp=Math.min(next.stats.currentHp,next.stats.maxHp);this.lastMaxHpLoss={side:foe,seer:next,amount:oldMax-next.stats.maxHp};this.log(`${next.name}的最大体力降低了${oldMax-next.stats.maxHp}点！`,foe?'enemy':'player');}}
     if(name==='海洋之心'||name==='魑魅魍魉'||name==='圣灵魔闪光'){const fraction=name==='海洋之心'?1/4:name==='魑魅魍魉'?1/5:1/8;this.hurt(target,Math.floor(target.stats.currentHp*fraction),foe,'被技能削减体力')}
     if(name==='灵魂附体'||name==='能量灌注'){user.stats.currentHp=0;const next=this.teams[side].find(s=>s!==user&&s.stats.currentHp>0);if(next){const a=name==='灵魂附体'?'spa':'def',b=name==='灵魂附体'?'spd':'spa';next.statLevels[a]=clamp(next.statLevels[a]+1,-6,6);next.statLevels[b]=clamp(next.statLevels[b]+1,-6,6);this.log(`${next.name}获得了${STATS[a]}与${STATS[b]}强化！`)}}
     const cap=desc.match(/受到(?:的)?伤害不超过(\d+)/);if(cap){const capTurns=desc.match(/(\d+)回合/);put(user,'伤害上限',capTurns?Number(capTurns[1]):2,Number(cap[1]));}
