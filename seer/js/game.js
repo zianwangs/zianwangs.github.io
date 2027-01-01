@@ -20,16 +20,16 @@ class Game{
   if(!playerMove)this.ui.log(`${b.player.name}没有可用技能，只能被动等待。`,'player');
   try{
    for(const [side,move] of order){
-    if(!move){if(side===1)this.ui.log(`${b.enemy.name}已没有可用技能，只能被动等待。`,'enemy');b.endAction(side);continue;}
+    if(!move){b.lastHealing=[0,0];b.lastStatusFirings=[];if(side===1)this.ui.log(`${b.enemy.name}已没有可用技能，只能被动等待。`,'enemy');b.endAction(side);const statusFirings=b.lastStatusFirings.slice();this.showHealing({healing:[...b.lastHealing],statusFirings});await this.showStatusFirings(statusFirings);this.ui.render();continue;}
     const actor=b.active[side],victim=b.active[1-side];
     if(actor.stats.currentHp<=0||victim.stats.currentHp<=0)continue;
     const actorHpBefore=actor.stats.currentHp;
-    const result=await b.use(side,move,side===order[0]?.[0]);if(result.maxHpLoss)this.pendingMaxHpLoss=result.maxHpLoss;
+    const result=await b.use(side,move,side===order[0]?.[0]);result.statusFirings=b.lastStatusFirings.slice();if(result.maxHpLoss)this.pendingMaxHpLoss=result.maxHpLoss;
     if(!result.blocked){this.ui.animate(side===1,move);if(result.crit)this.ui.critical(side===1);await sleep(260);}
     this.showHealing(result);
-    const selfDamage=Math.max(0,actorHpBefore-actor.stats.currentHp);if(selfDamage>0)this.ui.impact(side===1,selfDamage,false,1);
-    if(result.miss||result.hit===false&&result.effectiveness!==0)this.ui.impact(side===0,'MISS',false,1,true);else if((result.shieldBlocked||result.protectedBlocked)&&result.damage===0)this.ui.impact(side===0,0,false,1);else if(result.damage>0||result.effectiveness===0)this.ui.impact(side===0,result.damage,false,result.effectiveness);
-    this.ui.render();await sleep(330);
+    const statusSelfDamage=(result.statusFirings||[]).filter(e=>e.type==='damage'&&e.side===side).reduce((sum,e)=>sum+e.amount,0);const selfDamage=Math.max(0,actorHpBefore-actor.stats.currentHp-statusSelfDamage);if(selfDamage>0)this.ui.impact(side===1,selfDamage,false,1,false,result.statusFirings?.length?350:900);
+    if(result.miss||result.hit===false&&result.effectiveness!==0)this.ui.impact(side===0,'MISS',false,1,true,result.statusFirings?.length?350:900);else if((result.shieldBlocked||result.protectedBlocked)&&result.damage===0)this.ui.impact(side===0,0,false,1,false,result.statusFirings?.length?350:900);else if(result.damage>0||result.effectiveness===0)this.ui.impact(side===0,result.damage,false,result.effectiveness,false,result.statusFirings?.length?350:900);
+    await this.showStatusFirings(result.statusFirings||[]);this.ui.render();await sleep(330);
     if(this.finishIfEnded())return;
     if(victim.stats.currentHp<=0){
      this.ui.log(`${victim.name}倒下了！`,side===0?'enemy':'player');
@@ -55,13 +55,13 @@ class Game{
   const b=this.battle,enemy=b.enemy,player=b.player,usable=enemy.moveSet.filter(m=>m.ppNow>0);
   if(!usable.length)return null;
   const scored=usable.map(move=>{
-   const d=move.description||'';let score=0;
+   const d=move.description||'';let score=0,statUtility=0;
    if(move.category==='物理'||move.category==='特殊'){
     const atk=move.category==='物理'?enemy.stats.atk:enemy.stats.spa;
     const def=move.category==='物理'?player.stats.def:player.stats.spd;
     const eff=TYPE_CHART[move.type]?.[player.tempType||player.type]??1;
     score=(move.power||0)*(atk/Math.max(1,def))*eff*(move.type===enemy.type?1.45:1)+12;
-    if(move.power===0&&/随机范围50~150/.test(d))score=80*eff;
+    if(move.power===0&&/随机范围\s*\d+\s*[~～至-]\s*\d+/.test(d))score=80*eff;
     if(/小于1\/2/.test(d)&&player.stats.currentHp<player.stats.maxHp/2)score*=1.8;
     if(['海洋之心','魑魅魍魉','圣灵魔闪光'].includes(move.name))score=45;
     if(move.name==='极度冰点')score=95;
@@ -69,9 +69,10 @@ class Game{
    if(move.heal)score=enemy.stats.currentHp<enemy.stats.maxHp*.45?125*move.heal:1;
    for(const effect of move.secondaryEffects||[]){
     if(effect.type==='status'&&!player.statuses.some(s=>s.name===effect.status))score+=Math.max(0,effect.chance||0)*(move.category==='属性'?.6:.28);
-    if(effect.type==='statChange'){const recipient=effect.target===0?enemy:player,stats=Array.isArray(effect.stat)?effect.stat:[effect.stat],changes=Array.isArray(effect.change)?effect.change:[effect.change];score+=changes.reduce((a,n,i)=>{const stat=stats[i]||stats[0],level=recipient.statLevels[stat]||0;return a+(n>0&&recipient===enemy&&level<5?18:n<0&&recipient===player&&level>-5?16:0)},0)}
+    if(effect.type==='statChange'){const recipient=effect.target===0?enemy:player,stats=Array.isArray(effect.stat)?effect.stat:[effect.stat],changes=Array.isArray(effect.change)?effect.change:[effect.change];score+=changes.reduce((a,n,i)=>{const stat=stats[i]||stats[0],level=recipient.statLevels[stat]||0;return a+(n>0&&recipient===enemy&&level<6?18:n<0&&recipient===player&&level>-6?16:0)},0);if(move.category==='属性'){const chance=(effect.chance??100)/100,protectedFromDrop=player.statuses.some(st=>['白雾','护体光环','百变随心','镜影术','斗气护体'].includes(st.name));for(let i=0;i<changes.length;i++){const stat=stats[i]||stats[0],delta=Number(changes[i])||0;if(effect.target===0&&delta>0){const level=enemy.statLevels[stat]||0;statUtility+=Math.min(delta,Math.max(0,6-level))*chance;}else if(effect.target!==0&&delta<0&&!protectedFromDrop){const level=player.statLevels[stat]||0;statUtility+=Math.min(-delta,Math.max(0,level+6))*chance;}}}}
    }
    if(move.category==='属性'){
+    if(statUtility>0)score=Math.max(score,Math.min(112,66+statUtility*14));
     const active=name=>enemy.statuses.some(s=>s.name===name);
     const hpRatio=enemy.stats.currentHp/enemy.stats.maxHp;
     const physicalThreat=player.moveSet.some(m=>m.ppNow>0&&m.category==='物理');
@@ -99,11 +100,16 @@ class Game{
     if(active(move.name))score=0;
    }
    if(move.name==='眼球的掌控'&&b.alive(1).length<2)score=-100;
-   return {move,score};
+   const turnsSinceAttribute=Number.isFinite(enemy.lastAttributeActionTurn)?b.turn-enemy.lastAttributeActionTurn:Infinity;
+   if(move.category==='属性'&&turnsSinceAttribute<3&&!(move.heal&&enemy.stats.currentHp/enemy.stats.maxHp<.3))score=0;
+   return {move,score,statUtility};
   }).sort((a,c)=>c.score-a.score);
+  const turnsSinceAttribute=Number.isFinite(enemy.lastAttributeActionTurn)?b.turn-enemy.lastAttributeActionTurn:Infinity;
+  const buffChoices=scored.filter(x=>x.move.category==='属性'&&x.statUtility>=1);
+  if(turnsSinceAttribute>=3&&buffChoices.length&&enemy.stats.currentHp/enemy.stats.maxHp>.4&&player.stats.currentHp/player.stats.maxHp>.2&&Math.random()<.12){const bestBuff=buffChoices.sort((a,c)=>c.statUtility-a.statUtility).slice(0,3);const chosen=bestBuff[Math.floor(Math.random()*bestBuff.length)].move;enemy.lastAttributeActionTurn=b.turn;return chosen;}
   const finalists=scored.filter(x=>x.score>=Math.max(1,scored[0].score*.78)).slice(0,3);
   const choices=finalists.length?finalists:scored.slice(0,1);
-  return choices[Math.floor(Math.random()*choices.length)].move;
+  const chosen=choices[Math.floor(Math.random()*choices.length)].move;if(chosen.category==='属性')enemy.lastAttributeActionTurn=b.turn;return chosen;
  }
  chooseEnemySwitch(force=false){
   const b=this.battle,current=b.enemy,player=b.player;
@@ -130,8 +136,9 @@ class Game{
   return force||noMoves||emergency||best.score>currentValue+18?best.seer:null;
  }
  showPendingMaxHpLoss(seer){const loss=this.pendingMaxHpLoss;if(loss&&loss.seer===seer){this.ui.impact(loss.side===1,loss.amount,false,1);this.pendingMaxHpLoss=null}}
- showHealing(result){(result.healing||[]).forEach((amount,side)=>{if(amount>0)this.ui.impact(side===1,amount,true)});}
- async enemyAction(){const move=this.chooseEnemyMove();if(!move){this.ui.log(`${this.battle.enemy.name}已没有可用技能，只能被动等待。`,'enemy');this.battle.endAction(1);return}const actor=this.battle.enemy,actorHpBefore=actor.stats.currentHp,result=await this.battle.use(1,move,false);if(result.maxHpLoss)this.pendingMaxHpLoss=result.maxHpLoss;if(!result.blocked){this.ui.animate(true,move);if(result.crit)this.ui.critical(true);await sleep(250)}this.showHealing(result);const selfDamage=Math.max(0,actorHpBefore-actor.stats.currentHp);if(selfDamage>0)this.ui.impact(true,selfDamage,false,1);if(result.miss||result.hit===false&&result.effectiveness!==0)this.ui.impact(false,'MISS',false,1,true);else if((result.shieldBlocked||result.protectedBlocked)&&result.damage===0)this.ui.impact(false,0,false,1);else if(result.damage>0||result.effectiveness===0)this.ui.impact(false,result.damage,false,result.effectiveness);this.ui.render();await sleep(300);if(this.finishIfEnded())return;if(this.battle.player.stats.currentHp<=0){this.ui.log(`${this.battle.player.name}倒下了！`,'player');if(this.battle.alive(0).length){this.waiting=true;this.lock=false;this.ui.log('请选择下一只出战精灵！');this.ui.render();return}}if(this.battle.enemy.stats.currentHp<=0){this.ui.log(`${this.battle.enemy.name}倒下了！`,'enemy');const next=this.chooseEnemySwitch(true);if(next){await sleep(500);this.battle.switch(1,next);this.ui.render()}}}
+ showHealing(result){const statusHealing=[0,0];for(const event of result.statusFirings||[])if(event.type==='heal')statusHealing[event.side]+=event.amount;(result.healing||[]).forEach((amount,side)=>{const otherHealing=Math.max(0,amount-statusHealing[side]);if(otherHealing>0)this.ui.impact(side===1,otherHealing,true,1,false,result.statusFirings?.length?350:900)});}
+ async showStatusFirings(events){if(!events.length)return;await sleep(370);for(let i=0;i<events.length;i++){const event=events[i];this.ui.render();this.ui.impact(event.side===1,event.amount,event.type==='heal',1,false,350);if(i<events.length-1)await sleep(370);}}
+ async enemyAction(){const move=this.chooseEnemyMove();if(!move){this.battle.lastHealing=[0,0];this.battle.lastStatusFirings=[];this.ui.log(`${this.battle.enemy.name}已没有可用技能，只能被动等待。`,'enemy');this.battle.endAction(1);const statusFirings=this.battle.lastStatusFirings.slice();this.showHealing({healing:[...this.battle.lastHealing],statusFirings});await this.showStatusFirings(statusFirings);this.ui.render();return}const actor=this.battle.enemy,actorHpBefore=actor.stats.currentHp,result=await this.battle.use(1,move,false);result.statusFirings=this.battle.lastStatusFirings.slice();if(result.maxHpLoss)this.pendingMaxHpLoss=result.maxHpLoss;if(!result.blocked){this.ui.animate(true,move);if(result.crit)this.ui.critical(true);await sleep(250)}this.showHealing(result);const statusSelfDamage=(result.statusFirings||[]).filter(e=>e.type==='damage'&&e.side===1).reduce((sum,e)=>sum+e.amount,0);const selfDamage=Math.max(0,actorHpBefore-actor.stats.currentHp-statusSelfDamage);if(selfDamage>0)this.ui.impact(true,selfDamage,false,1,false,result.statusFirings?.length?350:900);if(result.miss||result.hit===false&&result.effectiveness!==0)this.ui.impact(false,'MISS',false,1,true,result.statusFirings?.length?350:900);else if((result.shieldBlocked||result.protectedBlocked)&&result.damage===0)this.ui.impact(false,0,false,1,false,result.statusFirings?.length?350:900);else if(result.damage>0||result.effectiveness===0)this.ui.impact(false,result.damage,false,result.effectiveness,false,result.statusFirings?.length?350:900);await this.showStatusFirings(result.statusFirings||[]);this.ui.render();await sleep(300);if(this.finishIfEnded())return;if(this.battle.player.stats.currentHp<=0){this.ui.log(`${this.battle.player.name}倒下了！`,'player');if(this.battle.alive(0).length){this.waiting=true;this.lock=false;this.ui.log('请选择下一只出战精灵！');this.ui.render();return}}if(this.battle.enemy.stats.currentHp<=0){this.ui.log(`${this.battle.enemy.name}倒下了！`,'enemy');const next=this.chooseEnemySwitch(true);if(next){await sleep(500);this.battle.switch(1,next);this.ui.render()}}}
  completeTurn(){if(this.ended)return;for(const team of this.battle.teams)for(const seer of team)seer.statuses=seer.statuses.filter(st=>!(['回避','空间跳跃','急转','暗影跳跃','虚无'].includes(st.name)&&st.evasionTurn===this.battle.turn));this.battle.turn++;this.waiting=true;this.lock=false;this.ui.render();}
  finishIfEnded(){if(this.ended)return true;const p=this.battle.alive(0).length,e=this.battle.alive(1).length;if(p&&e)return false;this.ended=true;this.waiting=false;this.lock=true;this.ui.render();const endingBattle=this.battle;setTimeout(()=>{if(this.battle!==endingBattle)return;this.audio.pause();this.audio.currentTime=0;const overlay=document.querySelector('#overlay');overlay.style.display='grid';overlay.innerHTML=`<div class="mode-card"><div class="end-title">${p?'🎉 对战胜利！':'战斗失败'}</div><p>本场对战结束 · 共进行 ${endingBattle.turn+1} 回合</p><div class="end-actions"><button class="primary" id="again1">再来一场 1v1</button><button class="secondary" id="again6">再来一场 6v6</button></div></div>`;overlay.querySelector('#again1').onclick=()=>this.start(1);overlay.querySelector('#again6').onclick=()=>this.start(6);this.ui.log(p?'战斗胜利！':'战斗失败！');},1500);return true}
 }

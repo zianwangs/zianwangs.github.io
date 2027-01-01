@@ -208,7 +208,7 @@ const MOVES = {
         "description": "技能使用成功时，15%改变对手防御等级-2。",
         "secondaryEffects": [
             {
-                "type": "status",
+                "type": "statChange",
                 "chance": 15,
                 "target": 1,
                 "stat": "def",
