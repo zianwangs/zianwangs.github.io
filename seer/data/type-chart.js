@@ -289,4 +289,3 @@ const TYPE_CHART = {
     },
 };
 
-export default TYPE_CHART;

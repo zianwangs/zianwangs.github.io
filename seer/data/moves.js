@@ -22564,4 +22564,3 @@ const MOVES = {
         "secondaryEffects": []
     },
 };
-export default MOVES;

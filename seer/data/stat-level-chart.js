@@ -95,4 +95,3 @@ const STAT_LEVEL_CHART = {
     },
 };
 
-export default STAT_LEVEL_CHART;

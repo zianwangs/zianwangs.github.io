@@ -15130,4 +15130,3 @@ const SEERS = {
         ]
     }
 };
-export default SEERS;

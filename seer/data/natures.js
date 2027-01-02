@@ -226,4 +226,3 @@ const NATURES = [
     },
 ];
 
-export default NATURES;
